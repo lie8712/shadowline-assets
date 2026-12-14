@@ -1,30 +1,7 @@
-# SHADOWLINE — External Assets (`lie8712/shadowline-assets`)
+# SHADOWLINE — Externalized 3D Assets & GitHub Pages Build (v6.00)
 
-3D WebGL climbing game **SHADOWLINE** with externalized GLB assets (`index.html` ~542 KB).
-
-## Structure
-
-```
-shadowline-assets/
-├── index.html                  # Lightweight HTML (~542 KB)
-└── assets/
-    └── models/
-        ├── shadow_spirit.glb   # 24-bone rigged Shadow Spirit character (2.26 MB)
-        ├── env_kit.glb         # Environment props & architectural kit (2.56 MB)
-        └── stage1_unified.glb  # Stage 01 3-Act unified Blender mesh (863 KB)
-```
-
-## Push to GitHub
-
-```bash
-git init
-git add .
-git commit -m "Initial commit: SHADOWLINE externalized GLB assets"
-git branch -M main
-git remote add origin https://github.com/lie8712/shadowline-assets.git
-git push -u origin main
-```
-
-- **Local preview**: `python3 -m http.server 8080` → `http://localhost:8080/` (uses `./assets/`)
-- **GitHub Pages**: `https://lie8712.github.io/shadowline-assets/` (uses `./assets/`)
-- **CDN (for Gemini Canvas / standalone HTML)**: `https://cdn.jsdelivr.net/gh/lie8712/shadowline-assets@main/assets/`
+- `index.html`: SHADOWLINE WebGL 3D Climbing Game (v6.00: Zero-Stretch Blender Triplanar UVs + AI-Generated PBR Textures + LightProbe IBL + Post-FX)
+- `assets/models/stage1_unified.glb`: Stage 01 3-Act 58.4m unified terrain & ruins (zero-stretch world-scale triplanar UVs + embedded AI-generated Albedo/Normal/Roughness maps)
+- `assets/models/env_kit.glb`: All 41 environment props (reference-refined silhouettes + zero-stretch world-scale triplanar UVs + embedded AI-generated PBR maps)
+- `assets/models/shadow_spirit.glb`: 24-bone rigged Shadow Spirit character
+- `assets/textures/`: Standalone 512x512 seamless AI-generated Albedo / Sobel Normal / Roughness PBR texture sets (7 materials x 3 maps)

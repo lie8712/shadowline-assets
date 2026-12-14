@@ -1817,8 +1817,10 @@ if (supportsDepthTex) {
       uCavityStrength:  { value: 0.64 },
       uValleyStrength:  { value: 0.56 },
       uOutlineStrength: { value: 0.72 },
-      uRidgeStrength:   { value: 0.46 },
-      uSunExp:          { value: 0.0 }
+      uRidgeStrength:   { value: 0.48 },
+      uSunExp:          { value: 0.0 },
+      uSunScreenPos:    { value: new THREE.Vector2(0.84, 0.88) },
+      uSunVisible:      { value: 0.65 }
     },
     vertexShader: `
       varying vec2 vUv;
@@ -1839,7 +1841,42 @@ if (supportsDepthTex) {
       uniform float uOutlineStrength;
       uniform float uRidgeStrength;
       uniform float uSunExp;
+      uniform vec2 uSunScreenPos;
+      uniform float uSunVisible;
       varying vec2 vUv;
+
+      // Fast 4-tap bilinear painterly bloom / halation for sunlit limestone, lanterns & character flame
+      vec3 sampleSoftBloom(vec2 uv, vec2 texel) {
+        vec3 acc = vec3(0.0);
+        vec2 bOffs[4];
+        bOffs[0] = vec2( 3.2,  3.2); bOffs[1] = vec2(-3.2,  3.2);
+        bOffs[2] = vec2( 3.2, -3.2); bOffs[3] = vec2(-3.2, -3.2);
+        for (int i = 0; i < 4; i++) {
+          vec3 s = texture2D(tDiffuse, clamp(uv + bOffs[i] * texel, 0.002, 0.998)).rgb;
+          float lum = dot(s, vec3(0.299, 0.587, 0.114));
+          acc += s * smoothstep(0.76, 1.25, lum) * 0.25;
+        }
+        return acc;
+      }
+
+      // Lightweight 4-step radial screen-space volumetric sunbeams (god-rays)
+      float sampleGodRays(vec2 uv) {
+        if (uSunVisible <= 0.02) return 0.0;
+        vec2 delta = (uSunScreenPos - uv) * 0.22;
+        vec2 cur = uv;
+        float rays = 0.0;
+        float decay = 1.0;
+        for (int i = 0; i < 4; i++) {
+          cur += delta;
+          float d = texture2D(tDepth, clamp(cur, 0.004, 0.996)).x;
+          float skyHit = smoothstep(0.996, 0.9997, d);
+          rays += skyHit * decay;
+          decay *= 0.76;
+        }
+        float sunDist = length((uv - uSunScreenPos) * vec2(uResolution.x / max(1.0, uResolution.y), 1.0));
+        float radialMask = smoothstep(1.35, 0.05, sunDist);
+        return (rays * 0.25) * radialMask * uSunVisible;
+      }
 
       float getLinearZ(vec2 uv) {
         float d = texture2D(tDepth, clamp(uv, 0.001, 0.999)).x;
@@ -1878,9 +1915,14 @@ if (supportsDepthTex) {
         vec3 baseCol = sampleFXAA(vUv, texel);
         float rawD = texture2D(tDepth, vUv).x;
         float envMask = texture2D(tNormal, vUv).a;
-        // Character (climberRoot) & sky dome bypass Cavity / Outline / Highlight 100%!
+        // Character (climberRoot) & sky dome bypass Cavity / Outline / Highlight, but still receive soft bloom + god-rays!
         if (rawD >= 0.99985 || envMask < 0.5) {
-          gl_FragColor = vec4(baseCol, 1.0);
+          vec3 skyBloom = sampleSoftBloom(vUv, texel);
+          float skyRays = sampleGodRays(vUv);
+          vec3 outCol = baseCol + skyBloom * vec3(1.06, 0.96, 0.82) * 0.42 + vec3(1.0, 0.91, 0.72) * skyRays * 0.12;
+          vec2 vc = vUv - 0.5;
+          outCol *= 1.0 - dot(vc, vc) * 0.13;
+          gl_FragColor = vec4(outCol, 1.0);
           #include <tonemapping_fragment>
           return;
         }
@@ -1893,19 +1935,17 @@ if (supportsDepthTex) {
         float wSum = 2.0;
         float maxRidge = rawC.b;
 
-        vec2 offs[12];
-        offs[0]  = vec2( 1.5,  0.0); offs[1]  = vec2(-1.5,  0.0);
-        offs[2]  = vec2( 0.0,  1.5); offs[3]  = vec2( 0.0, -1.5);
-        offs[4]  = vec2( 2.5,  2.5); offs[5]  = vec2(-2.5,  2.5);
-        offs[6]  = vec2( 2.5, -2.5); offs[7]  = vec2(-2.5, -2.5);
-        offs[8]  = vec2( 3.5,  0.0); offs[9]  = vec2(-3.5,  0.0);
-        offs[10] = vec2( 0.0,  3.5); offs[11] = vec2( 0.0, -3.5);
+        vec2 offs[8];
+        offs[0] = vec2( 1.5,  0.0); offs[1] = vec2(-1.5,  0.0);
+        offs[2] = vec2( 0.0,  1.5); offs[3] = vec2( 0.0, -1.5);
+        offs[4] = vec2( 2.6,  2.6); offs[5] = vec2(-2.6,  2.6);
+        offs[6] = vec2( 2.6, -2.6); offs[7] = vec2(-2.6, -2.6);
 
-        for (int i = 0; i < 12; i++) {
+        for (int i = 0; i < 8; i++) {
           vec2 suv = clamp(vUv + offs[i] * texel, 0.002, 0.998);
           float zS = getLinearZ(suv);
           float wz = exp(-abs(zS - zC) / zSigma);
-          float ws = (i < 4) ? 1.0 : ((i < 8) ? 0.72 : 0.45);
+          float ws = (i < 4) ? 1.0 : 0.68;
           float w = wz * ws;
           vec4 sVal = texture2D(tCavityRaw, suv);
           sumCG += sVal.rg * w;
@@ -1944,9 +1984,24 @@ if (supportsDepthTex) {
         vec3 ridgeTint = mix(vec3(0.55, 0.75, 1.00), vec3(1.02, 0.96, 0.82), sunZone);
         col += ridgeTint * hiMask * (0.18 + 0.46 * sunZone);
 
-        // 5. Subtle warm sun-glare hint at upper-right screen edge when player is exposed to sunlight
+        // 5. Luminous Painterly Sunlit Bloom & Volumetric God-Rays
+        vec3 bloom = sampleSoftBloom(vUv, texel);
+        col += bloom * vec3(1.08, 0.95, 0.76) * 0.34;
+        float godRay = sampleGodRays(vUv);
+        col += vec3(1.0, 0.90, 0.68) * godRay * (0.14 + 0.08 * uSunExp);
+
+        // 6. Subtle Atmospheric Aerial Depth Lift + Warm Sun-Glare
+        float aerial = smoothstep(32.0, 210.0, zC);
+        vec3 aerialTint = mix(vec3(0.56, 0.76, 0.94), vec3(0.84, 0.91, 0.98), sunZone);
+        col = mix(col, aerialTint, aerial * 0.16);
         float sunCorner = smoothstep(0.35, 1.25, vUv.x * 0.65 + vUv.y * 0.75);
-        col += vec3(0.11, 0.075, 0.025) * sunCorner * uSunExp * 0.45;
+        col += vec3(0.11, 0.075, 0.025) * sunCorner * uSunExp * 0.42;
+
+        // 7. Painterly shadow-preserving vibrancy & subtle optical vignette framing the spire
+        float lumG = dot(col, vec3(0.299, 0.587, 0.114));
+        col = mix(vec3(lumG), col, 1.07);
+        vec2 vc = vUv - 0.5;
+        col *= 1.0 - dot(vc, vc) * 0.14;
 
         gl_FragColor = vec4(col, 1.0);
         #include <tonemapping_fragment>
@@ -1964,6 +2019,13 @@ function renderSceneWithCavity() {
     cavityMat.uniforms.uInvProj.value.copy(camera.projectionMatrixInverse);
     cavityMat.uniforms.uProj.value.copy(camera.projectionMatrix);
     if (typeof shadowUniforms !== 'undefined') cavityMat.uniforms.uSunExp.value = shadowUniforms.uSunExposure.value;
+    if (typeof SUN_DIR !== 'undefined' && cavityMat.uniforms.uSunScreenPos) {
+      const _sunWorld = camera.position.clone().addScaledVector(SUN_DIR, 220);
+      const _sunProj = _sunWorld.project(camera);
+      const _sunFront = (_sunProj.z < 1.0);
+      cavityMat.uniforms.uSunScreenPos.value.set(_sunProj.x * 0.5 + 0.5, _sunProj.y * 0.5 + 0.5);
+      cavityMat.uniforms.uSunVisible.value = _sunFront ? Math.max(0.0, Math.min(1.0, 1.15 - Math.hypot(_sunProj.x, _sunProj.y) * 0.45)) : 0.0;
+    }
 
     // 1. Render Color + 24-bit Depth
     renderer.setRenderTarget(cavityRT);
@@ -2131,8 +2193,30 @@ window.__SHADOWLINE_DEBUG__ = {
 };
 
 
+// Studio Alpine Sky-to-Canyon Spherical-Harmonics IBL (THREE.LightProbe) — 100% WebGL1/WebGL2 & RenderTarget safe!
+(function buildAlpineSHLightProbe() {
+  try {
+    const probe = new THREE.LightProbe();
+    const sh = probe.sh.coefficients;
+    // L0 ambient base (luminous alpine cerulean-cream)
+    sh[0].set(0.36, 0.44, 0.56);
+    // L1 directional bands (Y: sky zenith vs canyon bounce, X/Z: golden sun hemisphere)
+    sh[1].set(0.10, 0.18, 0.30);
+    sh[2].set(0.14, 0.12, 0.08);
+    sh[3].set(0.18, 0.15, 0.10);
+    // L2 subtle sun-side warm grazing harmonics
+    sh[4].set(0.05, 0.04, 0.02);
+    sh[5].set(0.03, 0.04, 0.05);
+    sh[6].set(0.04, 0.03, 0.02);
+    sh[7].set(0.06, 0.05, 0.03);
+    sh[8].set(0.05, 0.04, 0.03);
+    probe.intensity = 0.28;
+    scene.add(probe);
+  } catch (e) { console.warn('LightProbe IBL skipped:', e); }
+})();
+
 // Deep cerulean sky fill + slate-indigo canyon bounce for rich cool shadows
-const hemiLight = new THREE.HemisphereLight(0x3e78c8, 0x163160, 0.62);
+const hemiLight = new THREE.HemisphereLight(0x4c8be0, 0x1d3f75, 0.56);
 scene.add(hemiLight);
 
 // Altitude Atmosphere: Translucent Drifting Sea-of-Clouds (added directly to scene -> excluded from normalRT outlines!)
@@ -2177,23 +2261,123 @@ const cloudLayers = [];
   scene.add(cloudSeaGroup);
 })();
 
+// Living World Atmosphere: Floating Sunlit Dust Motes, Circling Alpine Swallows & Warm Sanctuary Lantern Glows
+const _livingEnv = { dustPts: null, dustBase: null, birds: [], lanternGlows: [] };
+(function buildLivingAlpineAtmosphere() {
+  // 1. Shimmering Sunlit Dust / Pollen Motes drifting through sunbeams across 0m..64m
+  const dustCount = 220;
+  const dPos = new Float32Array(dustCount * 3);
+  const dBase = new Float32Array(dustCount * 4);
+  for (let i = 0; i < dustCount; i++) {
+    const px = (Math.sin(i * 19.3) * 0.5 + Math.cos(i * 7.1) * 0.5) * 28.0;
+    const py = 1.5 + ((i * 29.7) % 62.0);
+    const pz = 20.0 - ((i * 43.1) % 102.0);
+    dPos[i * 3] = px; dPos[i * 3 + 1] = py; dPos[i * 3 + 2] = pz;
+    dBase[i * 4] = px; dBase[i * 4 + 1] = py; dBase[i * 4 + 2] = pz; dBase[i * 4 + 3] = i * 0.73;
+  }
+  const dGeo = new THREE.BufferGeometry();
+  dGeo.setAttribute('position', new THREE.BufferAttribute(dPos, 3));
+  const dCanvas = document.createElement('canvas'); dCanvas.width = dCanvas.height = 32;
+  const dCtx = dCanvas.getContext('2d');
+  const dGrad = dCtx.createRadialGradient(16, 16, 1, 16, 16, 15);
+  dGrad.addColorStop(0.0, 'rgba(255, 246, 214, 0.95)');
+  dGrad.addColorStop(0.45, 'rgba(255, 232, 178, 0.45)');
+  dGrad.addColorStop(1.0, 'rgba(255, 224, 160, 0.0)');
+  dCtx.fillStyle = dGrad; dCtx.fillRect(0, 0, 32, 32);
+  const dMat = new THREE.PointsMaterial({
+    map: new THREE.CanvasTexture(dCanvas),
+    size: 0.42,
+    transparent: true,
+    opacity: 0.68,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    fog: true
+  });
+  const dustPts = new THREE.Points(dGeo, dMat);
+  scene.add(dustPts);
+  _livingEnv.dustPts = dustPts;
+  _livingEnv.dustBase = dBase;
+
+  // 2. Graceful Circling Alpine Birds / Swallows gliding across the sunlit gorge
+  const birdMat = new THREE.MeshBasicMaterial({ color: 0x1e3554, side: THREE.DoubleSide });
+  const wingGeo = new THREE.BufferGeometry();
+  wingGeo.setAttribute('position', new THREE.Float32BufferAttribute([
+    0, 0, 0.16,   0.72, 0.06, -0.06,   0, 0, -0.18
+  ], 3));
+  for (let b = 0; b < 7; b++) {
+    const grp = new THREE.Group();
+    const wL = new THREE.Mesh(wingGeo, birdMat);
+    const wR = new THREE.Mesh(wingGeo, birdMat);
+    wL.scale.x = -1;
+    grp.add(wL, wR);
+    scene.add(grp);
+    _livingEnv.birds.push({
+      grp, wL, wR,
+      cx: (b % 2 === 0 ? -10 : 12),
+      cy: 16.0 + b * 6.5,
+      cz: -12.0 - b * 9.5,
+      rx: 18.0 + (b % 3) * 7.0,
+      rz: 14.0 + (b % 2) * 8.0,
+      speed: (0.14 + (b % 3) * 0.04) * (b % 2 === 0 ? 1 : -1),
+      phase: b * 1.15
+    });
+  }
+
+  // 3. Warm Amber Sanctuary Lantern Accents (localized warm pools contrasting cool cobalt shade!)
+  const haloCanvas = document.createElement('canvas'); haloCanvas.width = haloCanvas.height = 64;
+  const hCtx = haloCanvas.getContext('2d');
+  const hGrad = hCtx.createRadialGradient(32, 32, 2, 32, 32, 30);
+  hGrad.addColorStop(0.0, 'rgba(255, 232, 168, 0.95)');
+  hGrad.addColorStop(0.32, 'rgba(255, 174, 72, 0.45)');
+  hGrad.addColorStop(1.0, 'rgba(255, 132, 42, 0.0)');
+  hCtx.fillStyle = hGrad; hCtx.fillRect(0, 0, 64, 64);
+  const haloTex = new THREE.CanvasTexture(haloCanvas);
+  const lanternCoords = [
+    [-2.85,  3.55,  10.72],
+    [ 2.52,  3.45,  10.12],
+    [ 0.80, 23.50, -15.40]
+  ];
+  lanternCoords.forEach(([lx, ly, lz], idx) => {
+    const sp = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: haloTex, transparent: true, opacity: 0.78, depthWrite: false, blending: THREE.AdditiveBlending
+    }));
+    sp.position.set(lx, ly, lz);
+    sp.scale.set(1.55, 1.55, 1.0);
+    scene.add(sp);
+    let pt = null;
+    if (idx < 2) {
+      pt = new THREE.PointLight(0xffb252, 1.85, 11.5, 2.0);
+      pt.position.set(lx, ly + 0.15, lz);
+      scene.add(pt);
+    }
+    _livingEnv.lanternGlows.push({ sp, pt, baseY: ly, phase: idx * 1.9 });
+  });
+})();
+
 // Cool cerulean sky-bounce fill from the shadow side so shaded limestone glows clear blue (never black!)
-const shadeFillLight = new THREE.DirectionalLight(0x6db2f8, 0.56);
+const shadeFillLight = new THREE.DirectionalLight(0x5ea6f5, 0.48);
 shadeFillLight.position.set(-34, 24, -26);
 shadeFillLight.castShadow = false;
 scene.add(shadeFillLight);
+
+// Warm golden alpine rim/backlight carving crisp sunlit silhouettes on spires, bridges & character
+const alpineRimLight = new THREE.DirectionalLight(0xffd282, 0.52);
+alpineRimLight.position.set(-22, 34, -46);
+alpineRimLight.castShadow = false;
+scene.add(alpineRimLight);
 
 // Upper-right/front sun: preserves Stage 1-4 East-Sun / West-Shade balance & casts crisp SHADOWLINE
 const SUN_POS = new THREE.Vector3(36, 46, 22);
 const SUN_DIR = SUN_POS.clone().normalize();
 
-const sunLight = new THREE.DirectionalLight(0xfff0c4, 3.55);
+const sunLight = new THREE.DirectionalLight(0xffe9b4, 3.35);
 sunLight.position.copy(SUN_POS);
 sunLight.castShadow = true;
-const SHADOW_RES = IS_MOBILE ? 1024 : 2048;
+// Static shadow map (autoUpdate=false) allows crisp 2048 shadows even on mobile at zero per-frame GPU cost!
+const SHADOW_RES = 2048;
 sunLight.shadow.mapSize.set(SHADOW_RES, SHADOW_RES);
-sunLight.shadow.bias = -0.00045;
-sunLight.shadow.normalBias = 0.042;
+sunLight.shadow.bias = -0.00034;
+sunLight.shadow.normalBias = 0.030;
 sunLight.shadow.camera.near = 6;
 sunLight.shadow.camera.far = 175;
 const sd = 34;
@@ -2220,68 +2404,218 @@ const ASSET_URLS = {
 };
 // (stage1_unified.glb loaded externally via ASSET_URLS.stage1Unified)
 
+const MAX_ANISO = Math.min(8, renderer.capabilities.getMaxAnisotropy ? renderer.capabilities.getMaxAnisotropy() : 4);
 const texLoader = new THREE.TextureLoader();
 function makeTiledTex(dataUrl, repX, repY, isColor) {
   const t = texLoader.load(dataUrl);
   t.wrapS = THREE.RepeatWrapping;
   t.wrapT = THREE.RepeatWrapping;
   t.repeat.set(repX, repY);
+  t.anisotropy = MAX_ANISO;
   if (isColor) t.encoding = THREE.sRGBEncoding;
   return t;
 }
 
+// High-Detail Seamless Procedural PBR Texture Synthesizer (Albedo + Sobel Normal + Roughness)
+const RICH_PBR_SETS = (function buildRichPBRSets() {
+  const mkPair = (size, fn, repX = 1, repY = 1, nStrength = 2.6) => {
+    const hBuf = new Float32Array(size * size);
+    const cAlb = document.createElement('canvas'); cAlb.width = cAlb.height = size;
+    const cRgh = document.createElement('canvas'); cRgh.width = cRgh.height = size;
+    const cNrm = document.createElement('canvas'); cNrm.width = cNrm.height = size;
+    const ctxA = cAlb.getContext('2d'), imgA = ctxA.createImageData(size, size);
+    const ctxR = cRgh.getContext('2d'), imgR = ctxR.createImageData(size, size);
+    const ctxN = cNrm.getContext('2d'), imgN = ctxN.createImageData(size, size);
+
+    const h2 = (x, y) => {
+      const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
+      return s - Math.floor(s);
+    };
+    const vNoise = (x, y, per) => {
+      const ix = Math.floor(x), iy = Math.floor(y);
+      const fx = x - ix, fy = y - iy;
+      const ux = fx * fx * (3 - 2 * fx), uy = fy * fy * (3 - 2 * fy);
+      const x0 = ((ix % per) + per) % per, x1 = (x0 + 1) % per;
+      const y0 = ((iy % per) + per) % per, y1 = (y0 + 1) % per;
+      const a = h2(x0, y0), b = h2(x1, y0), c = h2(x0, y1), d = h2(x1, y1);
+      return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+    };
+    const fbmTile = (u, v, basePer, octs) => {
+      let sum = 0, amp = 0.52, per = basePer;
+      for (let o = 0; o < octs; o++) {
+        sum += vNoise(u * per, v * per, per) * amp;
+        per *= 2; amp *= 0.48;
+      }
+      return sum;
+    };
+
+    for (let y = 0; y < size; y++) {
+      const v = y / size;
+      for (let x = 0; x < size; x++) {
+        const u = x / size;
+        const idx = y * size + x;
+        const out = fn(u, v, fbmTile);
+        hBuf[idx] = out.h;
+        const p = idx * 4;
+        imgA.data[p]     = Math.max(0, Math.min(255, out.r | 0));
+        imgA.data[p + 1] = Math.max(0, Math.min(255, out.g | 0));
+        imgA.data[p + 2] = Math.max(0, Math.min(255, out.b | 0));
+        imgA.data[p + 3] = 255;
+        const rv = Math.max(0, Math.min(255, (out.rough * 255) | 0));
+        imgR.data[p] = imgR.data[p + 1] = imgR.data[p + 2] = rv;
+        imgR.data[p + 3] = 255;
+      }
+    }
+    const at = (x, y) => hBuf[(((y % size) + size) % size) * size + (((x % size) + size) % size)];
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const tl = at(x - 1, y - 1), tc = at(x, y - 1), tr = at(x + 1, y - 1);
+        const ml = at(x - 1, y),                        mr = at(x + 1, y);
+        const bl = at(x - 1, y + 1), bc = at(x, y + 1), br = at(x + 1, y + 1);
+        const dx = ((tr + 2 * mr + br) - (tl + 2 * ml + bl)) * nStrength;
+        const dy = ((bl + 2 * bc + br) - (tl + 2 * tc + tr)) * nStrength;
+        const inv = 1.0 / Math.hypot(dx, dy, 1.0);
+        const p = (y * size + x) * 4;
+        imgN.data[p]     = Math.max(0, Math.min(255, ((-dx * inv) * 0.5 + 0.5) * 255));
+        imgN.data[p + 1] = Math.max(0, Math.min(255, ((-dy * inv) * 0.5 + 0.5) * 255));
+        imgN.data[p + 2] = Math.max(0, Math.min(255, (( 1.0 * inv) * 0.5 + 0.5) * 255));
+        imgN.data[p + 3] = 255;
+      }
+    }
+    ctxA.putImageData(imgA, 0, 0);
+    ctxR.putImageData(imgR, 0, 0);
+    ctxN.putImageData(imgN, 0, 0);
+
+    const wrap = (canvas, isColor) => {
+      const t = new THREE.CanvasTexture(canvas);
+      t.wrapS = t.wrapT = THREE.RepeatWrapping;
+      t.repeat.set(repX, repY);
+      t.anisotropy = MAX_ANISO;
+      if (isColor) t.encoding = THREE.sRGBEncoding;
+      t.needsUpdate = true;
+      return t;
+    };
+    return { map: wrap(cAlb, true), normalMap: wrap(cNrm, false), roughnessMap: wrap(cRgh, false) };
+  };
+
+  // 1. Carved Alpine Travertine / Ashlar Limestone
+  const limestone = mkPair(256, (u, v, fbm) => {
+    const n1 = fbm(u, v, 6, 4);
+    const n2 = fbm(u + 0.37, v + 0.19, 16, 3);
+    const pit = Math.pow(Math.max(0, 1.0 - fbm(u, v, 24, 2) * 1.45), 2.0);
+    const row = Math.floor(v * 4.0);
+    const uShift = (u + (row % 2) * 0.25) % 1.0;
+    const hSeam = Math.min((v * 4.0) % 1.0, 1.0 - ((v * 4.0) % 1.0));
+    const vSeam = Math.min((uShift * 2.0) % 1.0, 1.0 - ((uShift * 2.0) % 1.0));
+    const mortar = (1.0 - Math.min(1.0, Math.min(hSeam, vSeam) * 26.0));
+    const crack = Math.pow(1.0 - Math.abs(fbm(u, v, 10, 3) * 2.0 - 1.0), 8.0);
+    const h = Math.max(0, 0.65 + (n1 - 0.5) * 0.32 + (n2 - 0.5) * 0.14 - pit * 0.18 - mortar * 0.34 - crack * 0.16);
+    const shade = 0.88 + (n1 - 0.5) * 0.18 - mortar * 0.20 - crack * 0.12 - pit * 0.08;
+    const warmVar = (n2 - 0.5) * 14;
+    return {
+      h,
+      r: (240 * shade + warmVar),
+      g: (232 * shade + warmVar * 0.6),
+      b: (216 * shade - warmVar * 0.3),
+      rough: Math.min(0.96, 0.70 + mortar * 0.22 + pit * 0.14 - (n1 - 0.5) * 0.18)
+    };
+  }, 1, 1, 3.0);
+
+  // 2. Stratified Canyon Limestone Cliff
+  const cliff = mkPair(256, (u, v, fbm) => {
+    const n1 = fbm(u, v, 5, 4);
+    const n2 = fbm(u + 0.21, v + 0.63, 14, 3);
+    const strata = Math.sin((v * 6.0 + n1 * 0.85) * Math.PI * 2.0) * 0.5 + 0.5;
+    const ridgeCrack = Math.pow(1.0 - Math.abs(fbm(u * 1.4, v * 0.9, 8, 3) * 2.0 - 1.0), 6.0);
+    const h = Math.max(0, 0.52 + strata * 0.26 + (n1 - 0.5) * 0.26 + (n2 - 0.5) * 0.12 - ridgeCrack * 0.28);
+    const warmMix = strata * 0.65 + n1 * 0.35;
+    const cragAO = 1.0 - ridgeCrack * 0.30;
+    return {
+      h,
+      r: (192 + warmMix * 44) * cragAO,
+      g: (190 + warmMix * 36) * cragAO,
+      b: (184 + warmMix * 20) * cragAO,
+      rough: Math.min(0.98, 0.76 + ridgeCrack * 0.18 + (1.0 - strata) * 0.10)
+    };
+  }, 1, 1, 3.6);
+
+  // 3. Aged Alpine Cedar Timber
+  const wood = mkPair(256, (u, v, fbm) => {
+    const grain = fbm(u * 3.5, v * 0.45, 8, 4);
+    const ring = Math.sin((u * 14.0 + grain * 3.2) * Math.PI * 2.0) * 0.5 + 0.5;
+    const plank = Math.min((u * 4.0) % 1.0, 1.0 - ((u * 4.0) % 1.0));
+    const seam = 1.0 - Math.min(1.0, plank * 34.0);
+    const h = Math.max(0, 0.58 + ring * 0.18 + (grain - 0.5) * 0.14 - seam * 0.35);
+    const t = 0.80 + ring * 0.24 - seam * 0.32;
+    return {
+      h,
+      r: 152 * t, g: 112 * t, b: 78 * t,
+      rough: Math.min(0.96, 0.74 + seam * 0.20 + (1.0 - ring) * 0.12)
+    };
+  }, 1, 1, 2.4);
+
+  return { limestone, cliff, wood };
+})();
+
+const _distantPbrTargets = { cliff: [], limestone: [] };
 const SHARED_ENV_MATS = {
   MAT_Limestone: new THREE.MeshStandardMaterial({
     side: THREE.FrontSide,
-    color: 0xf7ecd6,
-    map: makeTiledTex(PBR_TEX_DATA.tex_limestone.albedo, 1, 1, true),
-    normalMap: makeTiledTex(PBR_TEX_DATA.tex_limestone.normal, 1, 1, false),
-    normalScale: new THREE.Vector2(0.36, 0.36),
-    roughness: 0.84
+    color: 0xf3e1c2,
+    map: RICH_PBR_SETS.limestone.map,
+    normalMap: RICH_PBR_SETS.limestone.normalMap,
+    roughnessMap: RICH_PBR_SETS.limestone.roughnessMap,
+    normalScale: new THREE.Vector2(0.82, 0.82),
+    roughness: 0.90, metalness: 0.03, envMapIntensity: 0.86
   }),
   MAT_Cliff: new THREE.MeshStandardMaterial({
     side: THREE.FrontSide,
-    color: 0xded7c8,
-    map: makeTiledTex(PBR_TEX_DATA.tex_cliff.albedo, 1, 1, true),
-    normalMap: makeTiledTex(PBR_TEX_DATA.tex_cliff.normal, 1, 1, false),
-    normalScale: new THREE.Vector2(0.48, 0.48),
-    roughness: 0.90,
+    color: 0xe2dcd0,
+    map: RICH_PBR_SETS.cliff.map,
+    normalMap: RICH_PBR_SETS.cliff.normalMap,
+    roughnessMap: RICH_PBR_SETS.cliff.roughnessMap,
+    normalScale: new THREE.Vector2(0.78, 0.78),
+    roughness: 0.94, metalness: 0.02, envMapIntensity: 0.74,
     flatShading: true
   }),
   MAT_SpireWarm: new THREE.MeshStandardMaterial({
     side: THREE.FrontSide,
     color: 0xfcf2db,
-    map: makeTiledTex(PBR_TEX_DATA.tex_limestone.albedo, 2, 3, true),
-    normalMap: makeTiledTex(PBR_TEX_DATA.tex_cliff.normal, 2, 3, false),
-    normalScale: new THREE.Vector2(0.42, 0.42),
-    roughness: 0.84,
+    map: RICH_PBR_SETS.limestone.map,
+    normalMap: RICH_PBR_SETS.cliff.normalMap,
+    roughnessMap: RICH_PBR_SETS.limestone.roughnessMap,
+    normalScale: new THREE.Vector2(0.88, 0.88),
+    roughness: 0.88, metalness: 0.03, envMapIntensity: 0.84,
     flatShading: true
   }),
   MAT_SpireCool: new THREE.MeshStandardMaterial({
     side: THREE.FrontSide,
     color: 0xede6d8,
-    map: makeTiledTex(PBR_TEX_DATA.tex_cliff.albedo, 2, 3, true),
-    normalMap: makeTiledTex(PBR_TEX_DATA.tex_cliff.normal, 2, 3, false),
-    normalScale: new THREE.Vector2(0.46, 0.46),
-    roughness: 0.89,
+    map: RICH_PBR_SETS.cliff.map,
+    normalMap: RICH_PBR_SETS.cliff.normalMap,
+    roughnessMap: RICH_PBR_SETS.cliff.roughnessMap,
+    normalScale: new THREE.Vector2(0.76, 0.76),
+    roughness: 0.91, metalness: 0.03, envMapIntensity: 0.80,
     flatShading: true
   }),
   MAT_Paving: new THREE.MeshStandardMaterial({
     side: THREE.FrontSide,
     color: 0xf7edd8,
-    map: makeTiledTex(PBR_TEX_DATA.tex_limestone.albedo, 1, 1, true),
-    normalMap: makeTiledTex(PBR_TEX_DATA.tex_limestone.normal, 1, 1, false),
-    normalScale: new THREE.Vector2(0.34, 0.34),
-    roughness: 0.84,
+    map: RICH_PBR_SETS.limestone.map,
+    normalMap: RICH_PBR_SETS.limestone.normalMap,
+    roughnessMap: RICH_PBR_SETS.limestone.roughnessMap,
+    normalScale: new THREE.Vector2(0.76, 0.76),
+    roughness: 0.85, metalness: 0.04, envMapIntensity: 0.92,
     flatShading: true
   }),
   MAT_Wood: new THREE.MeshStandardMaterial({
     side: THREE.FrontSide,
-    color: 0xa2744a,
-    map: makeTiledTex(PBR_TEX_DATA.tex_wood.albedo, 1, 1, true),
-    normalMap: makeTiledTex(PBR_TEX_DATA.tex_wood.normal, 1, 1, false),
-    normalScale: new THREE.Vector2(0.50, 0.50),
-    roughness: 0.88
+    color: 0xb68a60,
+    map: RICH_PBR_SETS.wood.map,
+    normalMap: RICH_PBR_SETS.wood.normalMap,
+    roughnessMap: RICH_PBR_SETS.wood.roughnessMap,
+    normalScale: new THREE.Vector2(0.92, 0.92),
+    roughness: 0.90, metalness: 0.02, envMapIntensity: 0.65
   }),
   MAT_Rope: new THREE.MeshStandardMaterial({
     side: THREE.FrontSide,
@@ -2452,6 +2786,26 @@ function applyHybridWorldBlend(mat, opts) {
             vec3 mossCol   = mix(mossDeep, mossLight, clamp(nFine * 0.65 + nDetail * 0.35, 0.0, 1.0));
             diffuseColor.rgb = mix(diffuseColor.rgb, mossCol, clamp(mossMask, 0.0, 0.92));
           }
+
+          // 4) Subtle Vertical Rain-Streak Weathering & Micro-Grain Tactility on vertical walls
+          float wallMask = 1.0 - smoothstep(0.35, 0.72, abs(wn.y));
+          float streak = hbNoise3(vec3(wp.x * 2.1, wp.y * 0.28, wp.z * 2.1));
+          float rainStain = smoothstep(0.58, 0.86, streak) * wallMask * 0.14;
+          diffuseColor.rgb *= (1.0 - rainStain * vec3(1.0, 0.94, 0.82));
+          diffuseColor.rgb *= (0.95 + nDetail * 0.10);
+        }`
+      )
+      .replace(
+        '#include <emissivemap_fragment>',
+        `#include <emissivemap_fragment>
+        {
+          // 5) Subtle Alpine Sky-Bounce & Golden Grazing Fresnel Rim on sculpted stone bevels
+          vec3 vDir = normalize(vViewPosition);
+          float fres = pow(max(1.0 - clamp(dot(normalize(normal), vDir), 0.0, 1.0), 0.0001), 3.4);
+          vec3 wnR = normalize(vHbWorldNormal);
+          float sunSide = smoothstep(-0.15, 0.65, dot(wnR, normalize(vec3(36.0, 46.0, 22.0))));
+          vec3 rimCol = mix(vec3(0.06, 0.14, 0.28), vec3(0.24, 0.19, 0.10), sunSide);
+          totalEmissiveRadiance += rimCol * fres * 0.28;
         }`
       );
   };
@@ -2856,8 +3210,8 @@ function rebuildStaticPerimeter() {
   };
 
   // 1. Rich Painterly Alpine Gorge Massifs, Layered Mountain Ranges, Distant Ruins, Pine Forests, Waterfall & Mist (ZERO OBBs!)
-  const cliffTexA = makeTiledTex(PBR_TEX_DATA.tex_cliff.albedo, 1, 1, true);
-  const cliffTexN = makeTiledTex(PBR_TEX_DATA.tex_cliff.normal, 1, 1, false);
+  const cliffTexA = RICH_PBR_SETS.cliff.map;
+  const cliffTexN = RICH_PBR_SETS.cliff.normalMap;
   const matSculptGorge = new THREE.MeshStandardMaterial({
     vertexColors: true,
     map: cliffTexA,
@@ -2876,6 +3230,7 @@ function rebuildStaticPerimeter() {
     metalness: 0.01,
     flatShading: true
   });
+  _distantPbrTargets.cliff.push(matSculptGorge, matGrandPeak);
   const matDistantRuin = new THREE.MeshStandardMaterial({
     color: 0xc8bba4,
     map: makeTiledTex(PBR_TEX_DATA.tex_limestone.albedo, 2, 2, true),
@@ -5702,6 +6057,7 @@ function spawnStage1ShadeSanctuaries() {
         if (ch.isMesh) {
           const mName = ch.material && ch.material.name ? ch.material.name.replace(/(?:[._]?\d{3}|[._]\d+)$/, '') : '';
           let mat = (mName === 'MAT_Paving') ? matPavingVCol : (SHARED_ENV_MATS[mName] || SHARED_ENV_MATS.MAT_Limestone);
+          adoptGlbPbrMaps(ch.material, mat, mName);
           const geo = ch.geometry;
           if (!geo.attributes.normal) geo.computeVertexNormals();
           if (!geo.attributes.uv) {
@@ -5736,6 +6092,52 @@ function spawnStage1ShadeSanctuaries() {
   }
 })();
 
+function adoptGlbPbrMaps(glbMat, sharedMat, mName) {
+  if (!glbMat || !sharedMat) return;
+  let changed = false;
+  if (glbMat.map && !sharedMat._hasAiMap) {
+    glbMat.map.wrapS = glbMat.map.wrapT = THREE.RepeatWrapping;
+    glbMat.map.anisotropy = MAX_ANISO;
+    glbMat.map.encoding = THREE.sRGBEncoding;
+    sharedMat.map = glbMat.map;
+    if (mName === 'MAT_SpireCool') sharedMat.color.setHex(0xeef3ff);
+    else if (mName === 'MAT_SpireWarm') sharedMat.color.setHex(0xfff8ec);
+    else sharedMat.color.setHex(0xffffff);
+    sharedMat._hasAiMap = true;
+    changed = true;
+  }
+  if (glbMat.normalMap && !sharedMat._hasAiNormal) {
+    glbMat.normalMap.wrapS = glbMat.normalMap.wrapT = THREE.RepeatWrapping;
+    glbMat.normalMap.anisotropy = MAX_ANISO;
+    sharedMat.normalMap = glbMat.normalMap;
+    sharedMat._hasAiNormal = true;
+    changed = true;
+  }
+  if (glbMat.roughnessMap && !sharedMat._hasAiRough) {
+    glbMat.roughnessMap.wrapS = glbMat.roughnessMap.wrapT = THREE.RepeatWrapping;
+    glbMat.roughnessMap.anisotropy = MAX_ANISO;
+    sharedMat.roughnessMap = glbMat.roughnessMap;
+    sharedMat._hasAiRough = true;
+    changed = true;
+  }
+  if (changed) {
+    sharedMat.needsUpdate = true;
+    if (mName === 'MAT_Cliff') {
+      _distantPbrTargets.cliff.forEach(dm => {
+        if (sharedMat.map) dm.map = sharedMat.map;
+        if (sharedMat.normalMap) dm.normalMap = sharedMat.normalMap;
+        dm.needsUpdate = true;
+      });
+    } else if (mName === 'MAT_Limestone') {
+      _distantPbrTargets.limestone.forEach(dm => {
+        if (sharedMat.map) dm.map = sharedMat.map;
+        if (sharedMat.normalMap) dm.normalMap = sharedMat.normalMap;
+        dm.needsUpdate = true;
+      });
+    }
+  }
+}
+
 (async function loadShadowlineEnvKit() {
   if (typeof THREE.GLTFLoader === 'undefined') return;
   try {
@@ -5767,6 +6169,7 @@ function spawnStage1ShadeSanctuaries() {
             const isThin = (mat === SHARED_ENV_MATS.MAT_Foliage || mat === SHARED_ENV_MATS.MAT_Cloth);
             repairGeometryNormals(ch.geometry, isThin);
             ensureVertexColors(ch.geometry, false);
+            adoptGlbPbrMaps(ch.material, mat, mName);
             ch.material = mat;
             ch.castShadow = !name.startsWith('distant_mountain');
             ch.receiveShadow = true;
@@ -9093,6 +9496,38 @@ function step(now) {
   // Drift Sea-of-Clouds gently
   for (let ci = 0; ci < cloudLayers.length; ci++) {
     cloudLayers[ci].grp.rotation.y = animClock * cloudLayers[ci].speed;
+  }
+  if (_livingEnv.dustPts && _livingEnv.dustBase) {
+    const dp = _livingEnv.dustPts.geometry.attributes.position.array;
+    const db = _livingEnv.dustBase;
+    for (let i = 0; i < db.length; i += 4) {
+      const idx3 = (i / 4) * 3;
+      const ph = db[i + 3];
+      dp[idx3]     = db[i]     + Math.sin(animClock * 0.42 + ph) * 0.85;
+      dp[idx3 + 1] = db[i + 1] + Math.sin(animClock * 0.58 + ph * 1.3) * 0.45;
+      dp[idx3 + 2] = db[i + 2] + Math.cos(animClock * 0.36 + ph * 0.9) * 0.85;
+    }
+    _livingEnv.dustPts.geometry.attributes.position.needsUpdate = true;
+  }
+  for (let bi = 0; bi < _livingEnv.birds.length; bi++) {
+    const bd = _livingEnv.birds[bi];
+    const ang = animClock * bd.speed + bd.phase;
+    const bx = bd.cx + Math.cos(ang) * bd.rx;
+    const bz = bd.cz + Math.sin(ang) * bd.rz;
+    const by = bd.cy + Math.sin(ang * 2.0 + bd.phase) * 1.6;
+    bd.grp.position.set(bx, by, bz);
+    const vx = -Math.sin(ang) * bd.rx * bd.speed;
+    const vz =  Math.cos(ang) * bd.rz * bd.speed;
+    bd.grp.rotation.y = Math.atan2(vx, vz);
+    const flap = Math.sin(animClock * 5.8 + bd.phase * 3.0) * 0.42;
+    bd.wL.rotation.z =  flap;
+    bd.wR.rotation.z = -flap;
+  }
+  for (let li = 0; li < _livingEnv.lanternGlows.length; li++) {
+    const lg = _livingEnv.lanternGlows[li];
+    const flick = 0.88 + 0.12 * Math.sin(animClock * 7.2 + lg.phase) + 0.06 * Math.sin(animClock * 13.7 + lg.phase * 2.1);
+    lg.sp.scale.setScalar(1.45 * flick);
+    if (lg.pt) lg.pt.intensity = 1.85 * flick;
   }
 
   // Update HUD (dirty-checked to avoid per-frame DOM style invalidation)
